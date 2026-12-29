@@ -152,6 +152,5 @@ jobs:
             artifacts/music-cli_*_amd64.deb
             artifacts/music-cli-*-x86_64.pkg.tar.zst
             artifacts/SHA256SUMS
-#           artifacts/music.exe
-#           artifacts/music-windows-x86.exe
+
 
