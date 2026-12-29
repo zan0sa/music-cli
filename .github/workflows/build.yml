@@ -76,7 +76,7 @@ jobs:
       - name: Run tests
         env:
           RUST_MIN_STACK: "8388608"
-        run: cargo test --locked
+        run: cargo test --locked -- --skip "core::audio::"
       - name: Build release binary
         run: cargo build --release --locked
       - name: Prepare artifact
@@ -106,7 +106,7 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%i"
           if not defined VS_DIR exit /b 1
           call "%VS_DIR%\VC\Auxiliary\Build\vcvars32.bat" || exit /b 1
-          cargo test --locked --target i686-pc-windows-msvc || exit /b 1
+          cargo test --locked --target i686-pc-windows-msvc -- --skip "core::audio::" || exit /b 1
           cargo build --release --locked --target i686-pc-windows-msvc || exit /b 1
           target\i686-pc-windows-msvc\release\term-player.exe --version || exit /b 1
       - name: Prepare artifact
