@@ -68,12 +68,14 @@ jobs:
 
   build-windows-x64:
     name: Windows (x86_64)
-    runs-on: windows-2022
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
+        env:
+          RUST_MIN_STACK: "8388608"
         run: cargo test --locked
       - name: Build release binary
         run: cargo build --release --locked
@@ -89,7 +91,7 @@ jobs:
 
   build-windows-x86:
     name: Windows (x86)
-    runs-on: windows-2022
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -98,6 +100,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test and build with the x86 MSVC toolchain
         shell: cmd
+        env:
+          RUST_MIN_STACK: "8388608"  # 8 MiB
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%i"
           if not defined VS_DIR exit /b 1
