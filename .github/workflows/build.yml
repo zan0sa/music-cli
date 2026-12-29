@@ -68,7 +68,7 @@ jobs:
 
   build-windows-x64:
     name: Windows (x86_64)
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -89,7 +89,7 @@ jobs:
 
   build-windows-x86:
     name: Windows (x86)
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
