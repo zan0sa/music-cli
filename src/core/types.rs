@@ -475,12 +475,29 @@ pub enum GlyphPalette {
     Ascii,
     HalfBlock,
     Pixel,
+    /// ASCII text over half-size ASCII drawn as an image.
+    AsciiMini,
+    /// Half-size ASCII alone.
+    Mini,
+}
+
+/// The image a layered palette draws under the terminal text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArtLayer {
+    Mini,
+    MiniAlone,
+    /// Mini ASCII alone on a grid this many hundredths finer than the
+    /// terminal's (`z`); no text over it.
+    Fine(u16),
 }
 
 impl GlyphPalette {
+    /// The `g` cycle: ASCII, ASCII over mini ASCII, mini ASCII, Pixel, HD.
     pub fn next(self) -> Self {
         match self {
-            Self::Ascii => Self::HalfBlock,
+            Self::Ascii => Self::AsciiMini,
+            Self::AsciiMini => Self::Mini,
+            Self::Mini => Self::HalfBlock,
             Self::HalfBlock => Self::Pixel,
             Self::Pixel => Self::Ascii,
         }
@@ -491,6 +508,8 @@ impl GlyphPalette {
             Self::Ascii => "ascii",
             Self::HalfBlock => "pixel",
             Self::Pixel => "hd",
+            Self::AsciiMini => "ascii+mini",
+            Self::Mini => "mini",
         }
     }
 
@@ -499,6 +518,17 @@ impl GlyphPalette {
             Self::Ascii => "ASCII",
             Self::HalfBlock => "Pixel",
             Self::Pixel => "HD",
+            Self::AsciiMini => "ASCII + mini ASCII",
+            Self::Mini => "Mini ASCII",
+        }
+    }
+
+    /// The image under the text, for the layered palettes (kitty graphics only).
+    pub fn under_layer(self) -> Option<ArtLayer> {
+        match self {
+            Self::AsciiMini => Some(ArtLayer::Mini),
+            Self::Mini => Some(ArtLayer::MiniAlone),
+            Self::Ascii | Self::HalfBlock | Self::Pixel => None,
         }
     }
 }

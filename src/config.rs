@@ -17,6 +17,24 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
+/// The `z` steps of the cover's mini ASCII: times finer than the terminal grid.
+pub const ART_SCALES: [f32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
+
+/// The `z` step closest to `scale`; an exact midpoint rounds up (`1.5` -> `2`).
+pub fn nearest_scale(scale: f32) -> f32 {
+    ART_SCALES
+        .into_iter()
+        .min_by(|a, b| {
+            let order = (a - scale).abs().total_cmp(&(b - scale).abs());
+            if order == std::cmp::Ordering::Equal {
+                b.total_cmp(a)
+            } else {
+                order
+            }
+        })
+        .unwrap_or(1.0)
+}
+
 #[derive(Clone, PartialEq, Serialize)]
 pub struct AppConfig {
     pub version: u32,
@@ -38,6 +56,8 @@ pub struct AppConfig {
     pub ytm_player_view: bool,
     pub zen_hands: bool,
     pub transition_particles: bool,
+    /// Mini ASCII cover this many times finer than the terminal grid (`z`).
+    pub art_scale: f32,
     pub proxy_url: Option<String>,
     pub import_download_dir: Option<PathBuf>,
     pub sc_cache_limit_mb: u64,
@@ -51,6 +71,8 @@ pub struct AppConfig {
     pub discord_rpc_client_id: String,
     pub favorite_stations: Vec<RadioStation>,
     pub ytm_save_session: bool,
+    /// Save every played YouTube Music / SoundCloud track into the music folder.
+    pub auto_save_played: bool,
     pub global_hotkeys_enabled: bool,
     pub hotkey_play_pause: String,
     pub hotkey_next: String,
@@ -119,6 +141,7 @@ impl<'de> Deserialize<'de> for AppConfig {
             ytm_player_view,
             zen_hands,
             transition_particles,
+            art_scale,
             proxy_url,
             import_download_dir,
             sc_cache_limit_mb,
@@ -132,6 +155,7 @@ impl<'de> Deserialize<'de> for AppConfig {
             discord_rpc_client_id,
             favorite_stations,
             ytm_save_session,
+            auto_save_played,
             global_hotkeys_enabled,
             hotkey_play_pause,
             hotkey_next,
@@ -145,6 +169,8 @@ impl<'de> Deserialize<'de> for AppConfig {
                 }
             }
         }
+        // a step that is gone (1.5x) becomes the nearest one
+        config.art_scale = nearest_scale(config.art_scale);
         config.extra = fields;
         if config.zen_layout == ZenLayout::Towers {
             config.zen_layout = ZenLayout::CoverLyrics;
@@ -176,6 +202,7 @@ impl Default for AppConfig {
             ytm_player_view: false,
             zen_hands: false,
             transition_particles: true,
+            art_scale: 1.0,
             proxy_url: None,
             import_download_dir: None,
             sc_cache_limit_mb: 512,
@@ -189,6 +216,7 @@ impl Default for AppConfig {
             discord_rpc_client_id: String::new(),
             favorite_stations: Vec::new(),
             ytm_save_session: false,
+            auto_save_played: true,
             global_hotkeys_enabled: true,
             hotkey_play_pause: "Ctrl+Alt+Space".into(),
             hotkey_next: "Ctrl+Alt+Right".into(),
@@ -353,6 +381,8 @@ fn merge_config_changes(saved: &mut AppConfig, previous: &AppConfig, current: &A
         transition_particles,
         favorite_stations,
         ytm_save_session,
+        art_scale,
+        auto_save_played,
         equalizer.enabled,
         equalizer.preset,
         equalizer.custom_gains,
@@ -954,6 +984,15 @@ mod phase_two_tests {
         assert_eq!(saved.audio_device.as_deref(), Some("New"));
         assert_eq!(saved.output_mode, OutputMode::Shared);
         assert_eq!(saved.volume, 0.6);
+    }
+
+    #[test]
+    fn legacy_ascii_size_migrates_to_the_nearest_menu_step_and_ties_round_up() {
+        assert_eq!(nearest_scale(1.5), 2.0);
+        assert_eq!(nearest_scale(2.5), 3.0);
+        assert_eq!(nearest_scale(4.4), 4.0);
+        let migrated: AppConfig = serde_json::from_str(r#"{"art_scale":1.5}"#).unwrap();
+        assert_eq!(migrated.art_scale, 2.0);
     }
 
     #[test]

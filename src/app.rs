@@ -126,6 +126,7 @@ pub struct App {
     ym_res_rx: Receiver<crate::core::ym::worker::YmResponse>,
     pub sc: ScState,
     sc_req_tx: Sender<crate::core::sc::worker::ScRequest>,
+    savers: crate::core::autosave::Savers,
     sc_res_rx: Receiver<crate::core::sc::worker::ScResponse>,
     pub spotify: SpotifyState,
     spotify_req_tx: Sender<crate::core::spotify::SpRequest>,
@@ -164,6 +165,8 @@ pub struct App {
     discord: DiscordPresence,
 
     pub status_msg: Option<(String, Instant)>,
+    /// Keeps the full frame rate for a moment after an animated change.
+    animate_until: Option<Instant>,
     pub audio_output_error: Option<String>,
     pub background_diagnostics: Vec<String>,
     pub resolve_ms: Option<u128>,
@@ -298,6 +301,7 @@ impl App {
             sc: ScState::default(),
             sc_req_tx,
             sc_res_rx,
+            savers: crate::core::autosave::spawn_savers(crate::config::app_data_dir()),
             spotify: SpotifyState::default(),
             spotify_req_tx,
             spotify_res_rx,
@@ -368,6 +372,7 @@ impl App {
             stream_now_playing: None,
             discord: DiscordPresence::default(),
             status_msg: None,
+            animate_until: None,
             audio_output_error: None,
             background_diagnostics: Vec::new(),
             resolve_ms: None,
@@ -394,6 +399,11 @@ impl App {
         app.catalog_tx = crossbeam_channel::bounded(1).0;
         app.resolve_tx = crossbeam_channel::bounded(1).0;
         app.prefetch_tx = crossbeam_channel::bounded(1).0;
+        app.savers = crate::core::autosave::Savers {
+            played: crossbeam_channel::bounded(1).0,
+            sync: crossbeam_channel::bounded(1).0,
+            events: crossbeam_channel::bounded(1).1,
+        };
         (app, commands, events)
     }
 
@@ -457,6 +467,30 @@ impl App {
         None
     }
 
+    /// How long the main loop may wait for input before drawing again:
+    /// ~30 fps while anything moves, slow when the screen is static.
+    pub fn frame_interval(&self) -> std::time::Duration {
+        let moving = matches!(
+            self.snapshot.state,
+            TransportState::Playing | TransportState::Buffering
+        ) || self.cover.angular_vel.abs() > 1e-3
+            || self.cover.transition_t < 1.0
+            || self.scanning;
+        if moving
+            || self
+                .animate_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            std::time::Duration::from_millis(33)
+        } else {
+            std::time::Duration::from_millis(250)
+        }
+    }
+
+    /// Keeps the full frame rate for a moment, e.g. while the visualizer decays.
+    pub fn keep_animating(&mut self) {
+        self.animate_until = Some(Instant::now() + std::time::Duration::from_millis(1500));
+    }
     pub fn tick(&mut self, dt_secs: f32) {
         if let Ok(startup) = self.library_startup.try_recv() {
             self.finish_library_startup(startup);
@@ -555,6 +589,14 @@ impl App {
                 StreamResult::RadioSearchFailed(message) => {
                     self.radio_busy = false;
                     self.set_status(message);
+                }
+            }
+        }
+        while let Ok(event) = self.savers.events.try_recv() {
+            match event {
+                crate::core::autosave::SaveEvent::Status(text) => self.set_status(text),
+                crate::core::autosave::SaveEvent::Saved(path) => {
+                    refresh_library |= self.index_download(&path);
                 }
             }
         }
@@ -814,6 +856,62 @@ impl App {
         self.terminal_compatibility || self.config.compatibility_mode
     }
 
+    /// The palette the cover is drawn with: above 1x (`z`) the layered
+    /// styles become mini ASCII alone on a finer grid, with no text over it.
+    pub fn cover_palette(&self) -> crate::core::types::GlyphPalette {
+        let palette = self.graphics.caps().effective(self.requested_palette());
+        if palette.under_layer().is_some() && self.config.art_scale > 1.01 {
+            crate::core::types::GlyphPalette::Mini
+        } else {
+            palette
+        }
+    }
+
+    /// The image under the cover's text, if the palette has one.
+    pub fn cover_layer(&self) -> Option<crate::core::types::ArtLayer> {
+        let layer = self.graphics.caps().effective(self.requested_palette()).under_layer()?;
+        Some(if self.config.art_scale > 1.01 {
+            crate::core::types::ArtLayer::Fine((self.config.art_scale * 100.0).round() as u16)
+        } else {
+            layer
+        })
+    }
+
+    /// `z`: the cover's mini ASCII 1x / 2x / 3x / 4x / 5x finer.
+    pub fn cycle_art_scale(&mut self) {
+        self.step_art_scale(1);
+    }
+
+    /// Steps the cover's mini ASCII size by `delta`, wrapping through 1x–5x.
+    pub fn step_art_scale(&mut self, delta: i32) {
+        let steps = crate::config::ART_SCALES;
+        let i = steps
+            .iter()
+            .position(|s| (*s - self.config.art_scale).abs() < 0.01)
+            .map_or(if delta > 0 { steps.len() as i32 - 1 } else { 0 }, |i| {
+                i as i32
+            });
+        let next = (i + delta).rem_euclid(steps.len() as i32) as usize;
+        self.config.art_scale = steps[next];
+        self.hitboxes.invalidate();
+        self.graphics.invalidate();
+        self.persist_config();
+        let layered = self
+            .graphics
+            .caps()
+            .effective(self.requested_palette())
+            .under_layer()
+            .is_some();
+        self.set_status(if layered {
+            format!("ASCII size: {}x finer", self.config.art_scale)
+        } else {
+            format!(
+                "ASCII size: {}x finer (shows with the ascii+mini and mini styles, g)",
+                self.config.art_scale
+            )
+        });
+    }
+
     pub fn requested_palette(&self) -> crate::core::types::GlyphPalette {
         if self.compatibility_mode() {
             crate::core::types::GlyphPalette::Ascii
@@ -832,16 +930,22 @@ impl App {
 
     pub fn hd_fallback(&self) -> Option<String> {
         use crate::core::types::GlyphPalette;
-        if self.config.glyph_palette != GlyphPalette::Pixel {
+        let palette = self.config.glyph_palette;
+        if palette != GlyphPalette::Pixel && palette.under_layer().is_none() {
             return None;
         }
+        let name = palette.display_name();
         if self.compatibility_mode() {
-            Some("HD > ASCII: режим совместимости".into())
-        } else if self.graphics.caps().effective(GlyphPalette::Pixel) == GlyphPalette::HalfBlock {
+            Some(format!("{name} > ASCII: режим совместимости"))
+        } else if palette == GlyphPalette::Pixel
+            && self.graphics.caps().effective(palette) == GlyphPalette::HalfBlock
+        {
             Some(format!(
                 "HD > Pixel: {}",
                 self.graphics.caps().unavailable_reason()
             ))
+        } else if self.graphics.caps().effective(palette) == GlyphPalette::Ascii {
+            Some(format!("{name} > ASCII: needs kitty graphics"))
         } else {
             None
         }
@@ -1175,13 +1279,7 @@ impl App {
         let Some(YtmItem::Track { item, .. }) = self.ytm.selected().cloned() else {
             return;
         };
-        let dest_dir = self
-            .roots
-            .iter()
-            .find(|root| !root.is_file())
-            .or(self.local.download_dir.as_ref())
-            .cloned()
-            .unwrap_or_else(|| crate::config::app_data_dir().join("downloads"));
+        let dest_dir = self.save_root();
         let fallback_dir = self
             .config
             .import_download_dir
@@ -1208,6 +1306,29 @@ impl App {
             self.ytm.download_refresh_tags = refresh_tags;
         } else {
             self.set_status("Скачивание занято. Повтори попытку");
+        }
+    }
+
+    /// The opened music folder: downloads and saved tracks go here.
+    pub fn save_root(&self) -> PathBuf {
+        self.roots
+            .iter()
+            .find(|root| !root.is_file())
+            .or(self.local.download_dir.as_ref())
+            .cloned()
+            .unwrap_or_else(|| crate::config::app_data_dir().join("downloads"))
+    }
+
+    /// Mirrors SoundCloud likes and playlists into `SoundCloud/` in the music folder.
+    pub fn sync_soundcloud(&mut self) {
+        let root = self.save_root();
+        if self
+            .savers
+            .sync
+            .send(crate::core::autosave::SaveJob::SyncSc { root })
+            .is_ok()
+        {
+            self.set_status("SoundCloud: синхронизация лайков и коллекций…");
         }
     }
 
@@ -1716,9 +1837,9 @@ mod tests {
 
     #[test]
     fn zen_hands_defaults_off_and_persists_both_toggle_states() {
-        let config: AppConfig = serde_json::from_str(r#"{"glyph_palette":"HalfBlock"}"#).unwrap();
+        let config: AppConfig = serde_json::from_str(r#"{"glyph_palette":"Mini"}"#).unwrap();
         assert!(!config.zen_hands);
-        assert_eq!(config.glyph_palette, GlyphPalette::HalfBlock);
+        assert_eq!(config.glyph_palette, GlyphPalette::Mini);
         let file = TestConfigFile::create(&config);
         let (mut app, _, _) = App::for_test(config);
         app.test_config = ConfigTestTarget::File(file.0.clone());
@@ -1726,7 +1847,7 @@ mod tests {
         app.toggle_zen_hands();
         let saved = file.read();
         assert!(saved.zen_hands);
-        assert_eq!(saved.glyph_palette, GlyphPalette::HalfBlock);
+        assert_eq!(saved.glyph_palette, GlyphPalette::Mini);
         let (restored, _, _) = App::for_test(saved);
         assert!(restored.zen_hands);
         app.toggle_zen_hands();

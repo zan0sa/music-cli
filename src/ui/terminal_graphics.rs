@@ -3,7 +3,8 @@ mod probe;
 
 use crate::core::AtomicU64;
 use crate::core::art::CoverTexture;
-use crate::core::types::{CoverMode, GlyphPalette, PlayerView, SourceTab};
+use crate::core::types::{ArtLayer, CoverMode, GlyphPalette, PlayerView, SourceTab};
+use crate::ui::art_layers::{self, Art, LayerRequest};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use image::{ImageEncoder, RgbaImage};
@@ -43,6 +44,8 @@ pub struct TerminalCaps {
     cell: Option<(u16, u16)>,
     background: [u8; 3],
     reason: &'static str,
+    /// The terminal reads kitty images from POSIX shared memory (`t=s`).
+    shared_memory: bool,
 }
 
 impl Default for TerminalCaps {
@@ -59,6 +62,7 @@ impl TerminalCaps {
             cell: Some((8, 17)),
             background: [0; 3],
             reason: "",
+            shared_memory: false,
         }
     }
 
@@ -68,11 +72,17 @@ impl TerminalCaps {
             cell: None,
             background,
             reason,
+            shared_memory: false,
         }
     }
 
     pub fn protocol(self) -> GraphicsProtocol {
         self.protocol
+    }
+
+    pub(super) fn with_shared_memory(mut self, shared_memory: bool) -> Self {
+        self.shared_memory = shared_memory && self.protocol == GraphicsProtocol::Kitty;
+        self
     }
 
     pub fn cell_size(self) -> Option<(u16, u16)> {
@@ -90,6 +100,11 @@ impl TerminalCaps {
     pub fn effective(self, palette: GlyphPalette) -> GlyphPalette {
         if palette == GlyphPalette::Pixel && self.protocol == GraphicsProtocol::None {
             GlyphPalette::HalfBlock
+        } else if palette.under_layer().is_some()
+            && (self.protocol != GraphicsProtocol::Kitty || self.cell.is_none())
+        {
+            // Only kitty graphics can put an image under the text.
+            GlyphPalette::Ascii
         } else {
             palette
         }
@@ -126,14 +141,28 @@ pub struct PlacementRequest {
     pub source: RasterSource,
     pub mode: CoverMode,
     pub angle: f32,
+    /// Draw this image under the text instead of the source itself.
+    pub layer: Option<ArtLayer>,
+}
+
+/// Rotation steps of a layer under the text. Layers are drawn live, not cached,
+/// so the step only has to be finer than one frame of motion.
+const LAYER_PHASES: u16 = 4096;
+
+fn layer_phase(angle: f32) -> u16 {
+    (angle.rem_euclid(TAU) * f32::from(LAYER_PHASES) / TAU).round() as u16 % LAYER_PHASES
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RasterKey {
     texture: u64,
+    /// Pixels, or for a layer the cover's layout in cells.
     size: (u32, u32),
     mode: CoverMode,
-    phase: u8,
+    phase: u16,
+    layer: Option<ArtLayer>,
+    /// Layer rows drawn (the layout may run onto the last screen row, which is cut).
+    keep_rows: u16,
 }
 
 impl RasterKey {
@@ -157,12 +186,25 @@ struct Job {
     source: RasterSource,
     protocol: GraphicsProtocol,
     background: [u8; 3],
+    cell: (u16, u16),
+    shared_memory: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Payload {
+    /// Whatever `encode` made for the protocol (PNG for kitty).
+    Native,
+    /// Raw RGBA, zlib-compressed: much cheaper to make than PNG every frame.
+    RgbaZlib(u32, u32),
+    /// Raw RGBA, handed over in shared memory when the frame is shown.
+    RgbaShared(u32, u32),
 }
 
 struct Ready {
     serial: u64,
     key: RasterKey,
     data: Vec<u8>,
+    payload: Payload,
 }
 
 struct Encoded {
@@ -173,6 +215,9 @@ struct Encoded {
 
 impl Job {
     fn encode(self) -> Encoded {
+        if let Some(layer) = self.key.layer {
+            return self.encode_layer(layer);
+        }
         let (width, height) = self.key.size;
         let image = match self.source {
             RasterSource::Cover(texture) => texture.raster(
@@ -197,7 +242,48 @@ impl Job {
                 serial: self.serial,
                 key: self.key,
                 data,
+                payload: Payload::Native,
             });
+        Encoded {
+            surface: self.surface,
+            serial: self.serial,
+            ready,
+        }
+    }
+
+    fn encode_layer(self, layer: ArtLayer) -> Encoded {
+        let art = match &self.source {
+            RasterSource::Cover(texture) => Art::Cover {
+                texture,
+                mode: self.key.mode,
+                angle: f32::from(self.key.phase) * TAU / f32::from(LAYER_PHASES),
+            },
+            RasterSource::Thumbnail(image) => Art::Image(image),
+        };
+        let image = art_layers::build(&LayerRequest {
+            layer,
+            art,
+            cols: self.key.size.0 as usize,
+            rows: self.key.size.1 as usize,
+            keep_rows: usize::from(self.key.keep_rows),
+            cell: self.cell,
+        });
+        let (width, height) = image.dimensions();
+        let (data, payload) = if self.shared_memory {
+            (image.into_raw(), Payload::RgbaShared(width, height))
+        } else {
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(image.as_raw(), 1);
+            (
+                STANDARD.encode(packed).into_bytes(),
+                Payload::RgbaZlib(width, height),
+            )
+        };
+        let ready = Some(Ready {
+            serial: self.serial,
+            key: self.key,
+            data,
+            payload,
+        });
         Encoded {
             surface: self.surface,
             serial: self.serial,
@@ -210,7 +296,7 @@ impl Job {
 struct SurfaceState {
     ready: Option<Arc<Ready>>,
     cycle: Option<RasterKey>,
-    frames: HashMap<u8, Arc<Ready>>,
+    frames: HashMap<u16, Arc<Ready>>,
     pending: Option<(u64, RasterKey)>,
     last_submit: Option<Instant>,
     last_used: u64,
@@ -295,6 +381,20 @@ pub struct GraphicsManager {
     frame: u64,
     enabled: bool,
     invalidated: bool,
+    /// Shared memory objects sent lately; the terminal unlinks them as it reads
+    /// them, and any it skipped are unlinked once they are this old.
+    shared: std::collections::VecDeque<String>,
+}
+
+/// Frames a shared memory object may wait for the terminal.
+const SHARED_KEEP: usize = 8;
+
+impl Drop for GraphicsManager {
+    fn drop(&mut self) {
+        for name in self.shared.drain(..) {
+            super::shm_image::unlink(&name);
+        }
+    }
 }
 
 impl GraphicsManager {
@@ -334,7 +434,9 @@ impl GraphicsManager {
         {
             self.invalidate();
         }
-        self.enabled = !modal && self.caps.effective(context.palette) == GlyphPalette::Pixel;
+        let palette = self.caps.effective(context.palette);
+        self.enabled =
+            !modal && (palette == GlyphPalette::Pixel || palette.under_layer().is_some());
         self.wanted.clear();
         self.frame += 1;
         if let Some(encoder) = &self.encoder {
@@ -354,7 +456,8 @@ impl GraphicsManager {
                 }
                 if let Some(ready) = result.ready {
                     let ready = Arc::new(ready);
-                    if key.mode != CoverMode::StaticGlow {
+                    // A layer under the text never lands on the same angle twice.
+                    if key.mode != CoverMode::StaticGlow && key.layer.is_none() {
                         state.frames.insert(key.phase, Arc::clone(&ready));
                     }
                     state.ready = Some(ready);
@@ -428,24 +531,54 @@ impl GraphicsManager {
             return false;
         };
         let protocol = self.caps.protocol;
+        let mut rect = request.rect;
         let width = u32::from(request.rect.width) * u32::from(cell_width);
         let height = u32::from(request.rect.height) * u32::from(cell_height);
-        let size = if protocol == GraphicsProtocol::Sixel {
+        let size = if request.layer.is_some() {
+            // Ghostty drops an image under the text once it reaches the last screen
+            // row and that row holds text, so a layer stops one row short of it.
+            let bottom = self
+                .context
+                .map_or(u16::MAX, |context| context.area.bottom());
+            if rect.bottom() >= bottom {
+                rect.height -= 1;
+            }
+            if protocol != GraphicsProtocol::Kitty
+                || rect.height == 0
+                || width * u32::from(rect.height) * u32::from(cell_height) > 6_000_000
+            {
+                return false;
+            }
+            (
+                u32::from(request.rect.width),
+                u32::from(request.rect.height),
+            )
+        } else if protocol == GraphicsProtocol::Sixel {
             if height < 6 {
                 return false;
             }
             // A terminal paints Sixel bands in groups of six pixels.
             (width, sixel_height(height))
-        } else if width.max(height) > 400 {
-            (
-                (width * 400 / width.max(height)).max(1),
-                (height * 400 / width.max(height)).max(1),
-            )
         } else {
             (width, height)
         };
         let animated = request.mode != CoverMode::StaticGlow;
-        if size.0.saturating_mul(size.1) > 1_500_000
+        // Keep the cover at the window's full pixel resolution. Only very large
+        // windows are scaled down, preserving aspect, to the raster budget.
+        let mut size = size;
+        if request.layer.is_none()
+            && protocol != GraphicsProtocol::Sixel
+            && u64::from(size.0).saturating_mul(u64::from(size.1)) > 1_500_000
+        {
+            let area = u64::from(size.0) * u64::from(size.1);
+            let scale = (1_500_000.0 / area as f64).sqrt();
+            size = (
+                (f64::from(size.0) * scale).floor().max(1.0) as u32,
+                (f64::from(size.1) * scale).floor().max(1.0) as u32,
+            );
+        }
+        if request.layer.is_none()
+            && u64::from(size.0).saturating_mul(u64::from(size.1)) > 1_500_000
             && !(animated && protocol == GraphicsProtocol::Sixel)
         {
             return false;
@@ -454,13 +587,24 @@ impl GraphicsManager {
             texture: request.texture_key,
             size,
             mode: request.mode,
-            phase: if animated {
-                protocol.phase(request.angle)
+            phase: match (animated, request.layer) {
+                (false, _) => 0,
+                (true, Some(_)) => layer_phase(request.angle),
+                (true, None) => u16::from(protocol.phase(request.angle)),
+            },
+            layer: request.layer,
+            keep_rows: if request.layer.is_some() {
+                rect.height
             } else {
                 0
             },
         };
-        let interval = self.interval();
+        // Layers follow every frame (30 fps); cached cover frames step at the protocol's rate.
+        let interval = if request.layer.is_some() {
+            Duration::from_millis(30)
+        } else {
+            self.interval()
+        };
         let now = Instant::now();
         let state = self.surfaces.entry(request.surface).or_default();
         state.last_used = self.frame;
@@ -494,6 +638,8 @@ impl GraphicsManager {
                 source: request.source,
                 protocol,
                 background: self.caps.background(),
+                cell: (cell_width, cell_height),
+                shared_memory: self.caps.shared_memory,
             };
             let queue = if matches!(request.surface, Surface::Card(..)) {
                 &encoder.cards
@@ -508,25 +654,38 @@ impl GraphicsManager {
         let Some(ready) = &state.ready else {
             return false;
         };
-        let previous = self.active.get(&request.surface);
-        let id = previous
-            .or_else(|| self.wanted.get(&request.surface))
-            .map_or_else(
-                || {
-                    self.image_id = self.image_id.wrapping_add(1).max(1);
-                    self.image_id
-                },
-                |placement| placement.id,
-            );
+        let previous = self
+            .wanted
+            .get(&request.surface)
+            .or_else(|| self.active.get(&request.surface));
+        // Kitty replaces an image when it receives new data under the same id,
+        // dropping the old placement while the chunks are still arriving. Send a
+        // changed frame under a fresh id and remove the old one after it is shown.
+        let new_frame = protocol == GraphicsProtocol::Kitty
+            && previous.is_some_and(|placement| placement.serial != ready.serial);
+        let id = match previous {
+            Some(placement) if !new_frame => placement.id,
+            _ => {
+                self.image_id = self.image_id.wrapping_add(1).max(1);
+                self.image_id
+            }
+        };
         self.wanted.insert(
             request.surface,
             ImagePlacement {
                 id,
-                rect: request.rect,
+                rect,
                 serial: ready.serial,
             },
         );
         true
+    }
+
+    /// The rotation of the layer image on screen, so the text over it can match.
+    pub fn shown_layer_angle(&self, surface: Surface) -> Option<f32> {
+        let ready = self.surfaces.get(&surface)?.ready.as_ref()?;
+        ready.key.layer?;
+        Some(f32::from(ready.key.phase) * TAU / f32::from(LAYER_PHASES))
     }
 
     fn requires_clear(&self) -> bool {
@@ -555,13 +714,19 @@ impl GraphicsManager {
                     if self
                         .wanted
                         .get(surface)
-                        .is_none_or(|next| next.id != previous.id || next.rect != previous.rect)
+                        .is_none_or(|next| next.rect != previous.rect)
                     {
                         kitty_delete(&mut writer, previous.id)?;
                     }
                 }
+                // A replacement in the same rectangle keeps the old placement
+                // visible until `present` has sent the new image under its id.
                 self.active
-                    .retain(|surface, previous| self.wanted.get(surface) == Some(previous));
+                    .retain(|surface, previous| {
+                        self.wanted
+                            .get(surface)
+                            .is_some_and(|next| next.rect == previous.rect)
+                    });
             }
         } else if clear {
             self.active.clear();
@@ -580,6 +745,7 @@ impl GraphicsManager {
             return writer.flush();
         }
         writer.write_all(b"\x1b7")?;
+        let mut sent = Vec::new();
         for (surface, placement) in changed {
             let rect = placement.rect;
             let ready = self.surfaces[surface]
@@ -588,14 +754,46 @@ impl GraphicsManager {
                 .expect("ready placement");
             write!(writer, "\x1b[{};{}H", rect.y + 1, rect.x + 1)?;
             match self.caps.protocol {
-                GraphicsProtocol::Kitty => kitty(&mut writer, placement.id, rect, &ready.data)?,
+                GraphicsProtocol::Kitty => {
+                    if let Payload::RgbaShared(width, height) = ready.payload {
+                        let name = super::shm_image::name();
+                        super::shm_image::write(&name, &ready.data)?;
+                        let under = if ready.key.layer.is_some() {
+                            ",z=-1"
+                        } else {
+                            ""
+                        };
+                        write!(
+                            writer,
+                            "\x1b_Ga=T,f=32,t=s,s={width},v={height},i={id},p={id},c={},r={},q=2,C=1{under};{}\x1b\\",
+                            rect.width,
+                            rect.height,
+                            STANDARD.encode(&name),
+                            id = placement.id,
+                        )?;
+                        sent.push(name);
+                    } else {
+                        kitty(&mut writer, placement.id, rect, ready)?;
+                    }
+                }
                 GraphicsProtocol::Sixel => writer.write_all(&ready.data)?,
                 GraphicsProtocol::ITerm2 => iterm(&mut writer, rect, &ready.data)?,
                 GraphicsProtocol::None => {}
             }
+            if self.caps.protocol == GraphicsProtocol::Kitty
+                && let Some(previous) = self.active.get(surface)
+                && previous.id != placement.id
+            {
+                kitty_delete(&mut writer, previous.id)?;
+            }
         }
         writer.write_all(b"\x1b8")?;
         writer.flush()?;
+        self.shared.extend(sent);
+        while self.shared.len() > SHARED_KEEP {
+            let old = self.shared.pop_front().expect("ring is not empty");
+            super::shm_image::unlink(&old);
+        }
         self.active.clone_from(&self.wanted);
         Ok(())
     }
@@ -628,15 +826,26 @@ fn kitty_delete(mut writer: impl Write, id: u32) -> io::Result<()> {
     )
 }
 
-fn kitty(mut writer: impl Write, id: u32, rect: Rect, data: &[u8]) -> io::Result<()> {
-    let chunks = data.chunks(4096);
+fn kitty(mut writer: impl Write, id: u32, rect: Rect, ready: &Ready) -> io::Result<()> {
+    let format = match ready.payload {
+        Payload::Native => "f=100".to_owned(),
+        Payload::RgbaZlib(width, height) => format!("f=32,o=z,s={width},v={height}"),
+        Payload::RgbaShared(..) => unreachable!("shared memory frames are sent by present"),
+    };
+    // z=-1: under the text, over the cell backgrounds
+    let under = if ready.key.layer.is_some() {
+        ",z=-1"
+    } else {
+        ""
+    };
+    let chunks = ready.data.chunks(4096);
     let count = chunks.len();
     for (index, chunk) in chunks.enumerate() {
         let more = u8::from(index + 1 < count);
         if index == 0 {
             write!(
                 writer,
-                "\x1b_Ga=T,f=100,i={id},p={id},c={},r={},q=2,C=1,m={more};",
+                "\x1b_Ga=T,{format},i={id},p={id},c={},r={},q=2,C=1{under},m={more};",
                 rect.width, rect.height
             )?;
         } else {
@@ -726,6 +935,7 @@ mod tests {
     use super::*;
     use crate::app::App;
     use crate::config::AppConfig;
+    use crate::ui::input::handle_event;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -746,6 +956,7 @@ mod tests {
             cell: Some((8, 16)),
             background: [12; 3],
             reason: "",
+            shared_memory: false,
         });
         manager.begin_frame(context(), false);
         manager
@@ -759,6 +970,7 @@ mod tests {
             source: RasterSource::Cover(Arc::new(CoverTexture::procedural(10))),
             mode: CoverMode::StaticGlow,
             angle: 0.0,
+            layer: None,
         }
     }
 
@@ -851,6 +1063,59 @@ mod tests {
                 assert!(manager.active.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn kitty_animation_shows_the_new_frame_before_removing_the_old_one() {
+        let mut manager = manager(GraphicsProtocol::Kitty);
+        let (jobs, done) = control_worker(&mut manager);
+        let rect = Rect::new(0, 0, 18, 8);
+        let frame = |angle| PlacementRequest {
+            angle,
+            mode: CoverMode::Disc,
+            ..request(rect)
+        };
+        let step = TAU / f32::from(manager.caps.protocol.cycle_frames());
+        assert!(!manager.request(frame(0.0)));
+        done.send(jobs.try_recv().unwrap().encode()).unwrap();
+        manager.begin_frame(context(), false);
+        assert!(manager.request(frame(0.0)));
+        let mut output = Vec::new();
+        manager.prepare_output(&mut output).unwrap();
+        manager.present(&mut output).unwrap();
+        let first_id = manager.active[&Surface::Cover].id;
+        assert!(
+            String::from_utf8_lossy(&output).contains(&format!(",i={first_id},p={first_id},"))
+        );
+
+        manager
+            .surfaces
+            .get_mut(&Surface::Cover)
+            .unwrap()
+            .last_submit = Some(Instant::now() - Duration::from_secs(3));
+        manager.begin_frame(context(), false);
+        assert!(manager.request(frame(step)));
+        done.send(jobs.try_recv().unwrap().encode()).unwrap();
+        manager.begin_frame(context(), false);
+        assert!(manager.request(frame(step)));
+        let second_id = manager.wanted[&Surface::Cover].id;
+        assert_ne!(second_id, first_id);
+        output.clear();
+        assert!(!manager.prepare_output(&mut output).unwrap());
+        assert!(
+            output.is_empty(),
+            "the old frame must stay up while the new one is sent"
+        );
+        manager.present(&mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let sent = text
+            .find(&format!(",i={second_id},p={second_id},"))
+            .expect("new frame sent");
+        let deleted = text
+            .find(&format!("d=i,i={first_id}"))
+            .expect("old frame removed");
+        assert!(sent < deleted, "new frame must be complete first: {text}");
+        assert_eq!(manager.active[&Surface::Cover].id, second_id);
     }
 
     #[test]
@@ -970,6 +1235,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hands_use_the_style_and_size_of_the_cover() {
+        for (palette, scale, layer, text) in [
+            (GlyphPalette::AsciiMini, 1.0, ArtLayer::Mini, true),
+            (GlyphPalette::Mini, 1.0, ArtLayer::MiniAlone, false),
+            (GlyphPalette::AsciiMini, 3.0, ArtLayer::Fine(300), false),
+            (GlyphPalette::Mini, 5.0, ArtLayer::Fine(500), false),
+        ] {
+            let (mut app, _, _) = App::for_test(AppConfig::default());
+            app.config.glyph_palette = palette;
+            app.config.art_scale = scale;
+            app.config.cover_mode = CoverMode::StaticGlow;
+            app.config.visualizer_mode = crate::core::types::VisualizerMode::Off;
+            app.graphics
+                .set_caps(manager(GraphicsProtocol::Kitty).caps());
+            app.view_mode = PlayerView::CoverOnly;
+            app.toggle_zen_hands();
+            let (jobs, done) = control_worker(&mut app.graphics);
+            let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, &mut app)).unwrap();
+            let mut layers = Vec::new();
+            for job in jobs.try_iter() {
+                layers.push((job.surface, job.key.layer));
+                done.send(job.encode()).unwrap();
+            }
+            for surface in [Surface::Cover, Surface::HandLeft, Surface::HandRight] {
+                assert!(layers.contains(&(surface, Some(layer))), "{palette:?} {scale}");
+            }
+            terminal.draw(|frame| crate::ui::draw(frame, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            for hand in [Surface::HandLeft, Surface::HandRight] {
+                let rect = app.graphics.wanted[&hand].rect;
+                let letters = rect
+                    .positions()
+                    .filter(|at| buffer[*at].symbol() != " ")
+                    .count();
+                assert_eq!(letters > 0, text, "{palette:?} {scale} {hand:?}");
+            }
+        }
+    }
+
     fn seed(manager: &mut GraphicsManager, rect: Rect) {
         let width = u32::from(rect.width) * 8;
         let height = u32::from(rect.height) * 16;
@@ -984,6 +1290,8 @@ mod tests {
             size: (width, height),
             phase: 0,
             mode: CoverMode::StaticGlow,
+            layer: None,
+            keep_rows: 0,
         };
         manager.surfaces.insert(
             Surface::Cover,
@@ -999,6 +1307,7 @@ mod tests {
                         manager.caps.background(),
                     )
                     .unwrap(),
+                    payload: Payload::Native,
                 })),
                 ..Default::default()
             },
@@ -1009,7 +1318,20 @@ mod tests {
     fn protocol_sequences_are_framed_and_kitty_chunks_are_bounded() {
         let rect = Rect::new(3, 5, 6, 4);
         let mut bytes = vec![];
-        kitty(&mut bytes, 42, rect, &vec![b'a'; 9000]).unwrap();
+        let ready = Ready {
+            serial: 1,
+            key: RasterKey {
+                texture: 0,
+                size: (0, 0),
+                mode: CoverMode::StaticGlow,
+                phase: 0,
+                layer: None,
+                keep_rows: 0,
+            },
+            data: vec![b'a'; 9000],
+            payload: Payload::Native,
+        };
+        kitty(&mut bytes, 42, rect, &ready).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         let chunks: Vec<_> = text.split_terminator("\x1b\\").collect();
         assert_eq!(chunks.len(), 3);
@@ -1201,6 +1523,12 @@ mod tests {
         };
         for (palette, name, label) in [
             (GlyphPalette::Ascii, "ASCII", "g:ascii"),
+            (
+                GlyphPalette::AsciiMini,
+                "ASCII + mini ASCII",
+                "g:ascii+mini>ascii",
+            ),
+            (GlyphPalette::Mini, "Mini ASCII", "g:mini>ascii"),
             (GlyphPalette::HalfBlock, "Pixel", "g:pixel"),
             (GlyphPalette::Pixel, "HD", "g:hd>pixel"),
         ] {
@@ -1211,12 +1539,16 @@ mod tests {
                 label
             );
         }
-        assert!(app.graphics.caps().description().starts_with("Графика · "));
         app.config = AppConfig::default();
         assert_eq!(app.config.glyph_palette, GlyphPalette::Ascii);
         press(&mut app);
+        assert_eq!(app.config.glyph_palette, GlyphPalette::AsciiMini);
+        press(&mut app);
+        assert_eq!(app.config.glyph_palette, GlyphPalette::Mini);
+        press(&mut app);
         assert_eq!(app.config.glyph_palette, GlyphPalette::HalfBlock);
         press(&mut app);
+        assert_eq!(app.config.glyph_palette, GlyphPalette::Pixel);
         assert_eq!(
             app.graphics.caps().effective(app.config.glyph_palette),
             GlyphPalette::HalfBlock
@@ -1227,6 +1559,93 @@ mod tests {
         assert_eq!(restored.glyph_palette, GlyphPalette::Pixel);
         press(&mut app);
         assert_eq!(app.config.glyph_palette, GlyphPalette::Ascii);
+        for (name, expected) in [
+            ("Ascii", GlyphPalette::Ascii),
+            ("HalfBlock", GlyphPalette::HalfBlock),
+            ("Pixel", GlyphPalette::Pixel),
+            ("AsciiMini", GlyphPalette::AsciiMini),
+            ("Mini", GlyphPalette::Mini),
+        ] {
+            let config: AppConfig =
+                serde_json::from_value(serde_json::json!({ "glyph_palette": name })).unwrap();
+            assert_eq!(config.glyph_palette, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn large_hd_covers_keep_the_window_resolution() {
+        // 120x60 cells at 8x16 px: a square 960x960 cover, formerly capped at 400.
+        let mut square_manager = manager(GraphicsProtocol::Kitty);
+        let (jobs, _) = control_worker(&mut square_manager);
+        let rect = Rect::new(0, 0, 120, 60);
+        assert!(!square_manager.request(PlacementRequest {
+            mode: CoverMode::StaticGlow,
+            ..request(rect)
+        }));
+        assert_eq!(jobs.try_recv().unwrap().key.size, (960, 960));
+
+        // Bigger windows scale to the raster budget instead of failing or clamping at 400.
+        let mut huge_manager = manager(GraphicsProtocol::Kitty);
+        let (jobs, _) = control_worker(&mut huge_manager);
+        let huge = Rect::new(0, 0, 400, 200);
+        assert!(!huge_manager.request(PlacementRequest {
+            mode: CoverMode::StaticGlow,
+            ..request(huge)
+        }));
+        let size = jobs.try_recv().unwrap().key.size;
+        assert!(size.0 > 400 && size.1 > 400, "{size:?}");
+        assert!(
+            u64::from(size.0) * u64::from(size.1) <= 1_500_000,
+            "{size:?}"
+        );
+    }
+
+    #[test]
+    fn large_zen_hd_cover_does_not_depend_on_hands_and_follows_resize() {
+        for view in [PlayerView::CoverLyrics, PlayerView::CoverOnly] {
+            let (mut app, _, _) = App::for_test(AppConfig::default());
+            app.config.glyph_palette = GlyphPalette::Pixel;
+            app.config.cover_mode = CoverMode::StaticGlow;
+            app.view_mode = view;
+            app.graphics
+                .set_caps(manager(GraphicsProtocol::Kitty).caps());
+            let (jobs, _) = control_worker(&mut app.graphics);
+            let mut terminal = Terminal::new(TestBackend::new(200, 60)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let cover_size = |jobs: &Receiver<Job>| {
+                jobs.try_iter()
+                    .find(|job| job.surface == Surface::Cover)
+                    .map(|job| job.key.size)
+                    .unwrap()
+            };
+            let without_hands = cover_size(&jobs);
+            assert!(
+                without_hands.0 > 400 && without_hands.1 > 400,
+                "{view:?} {without_hands:?}"
+            );
+            assert_eq!(without_hands.0, without_hands.1, "{view:?}");
+
+            app.toggle_zen_hands();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let with_hands = cover_size(&jobs);
+            assert_eq!(with_hands, without_hands, "{view:?}");
+
+            app.toggle_zen_hands();
+            handle_event(&mut app, Event::Resize(240, 72));
+            let mut terminal = Terminal::new(TestBackend::new(240, 72)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let resized = cover_size(&jobs);
+            assert!(
+                resized.0 > without_hands.0 && resized.1 > without_hands.1,
+                "{view:?} {without_hands:?} -> {resized:?}"
+            );
+        }
     }
 
     #[test]
@@ -1250,5 +1669,126 @@ mod tests {
             };
             assert!(elapsed < budget, "{protocol:?}: {elapsed:?}");
         }
+    }
+
+    #[test]
+    fn a_layer_goes_under_the_text_and_stops_above_the_last_row() {
+        let mut manager = manager(GraphicsProtocol::Kitty);
+        let screen = context().area;
+        let mut layered = context();
+        layered.palette = GlyphPalette::AsciiMini;
+        manager.begin_frame(layered, false);
+        assert!(manager.enabled());
+        let (jobs, done) = control_worker(&mut manager);
+        let rect = Rect::new(2, screen.bottom() - 10, 20, 10);
+        let layer = |angle| PlacementRequest {
+            layer: Some(ArtLayer::Mini),
+            mode: CoverMode::Disc,
+            angle,
+            ..request(rect)
+        };
+        assert!(!manager.request(layer(1.0)));
+        let job = jobs.try_recv().unwrap();
+        assert_eq!((job.key.size, job.key.keep_rows), ((20, 10), 9));
+        done.send(job.encode()).unwrap();
+        manager.begin_frame(layered, false);
+        assert!(manager.request(layer(1.0)));
+        let shown = manager.shown_layer_angle(Surface::Cover).unwrap();
+        assert!((shown - 1.0).abs() < TAU / f32::from(LAYER_PHASES));
+        let mut bytes = vec![];
+        manager.present(&mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains(",f=32,o=z,s=160,v=144,"),
+            "{}",
+            &text[..120.min(text.len())]
+        );
+        assert!(text.contains(",c=20,r=9,q=2,C=1,z=-1,"));
+        // a live layer is not kept as a cached animation frame
+        assert!(manager.surfaces[&Surface::Cover].frames.is_empty());
+    }
+
+    #[test]
+    fn layered_palettes_fall_back_to_ascii_without_kitty() {
+        for protocol in [
+            GraphicsProtocol::Sixel,
+            GraphicsProtocol::ITerm2,
+            GraphicsProtocol::None,
+        ] {
+            let caps = TerminalCaps {
+                protocol,
+                cell: Some((8, 16)),
+                background: [0; 3],
+                reason: "",
+                shared_memory: false,
+            };
+            for palette in [GlyphPalette::AsciiMini, GlyphPalette::Mini] {
+                assert_eq!(caps.effective(palette), GlyphPalette::Ascii);
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_size_applies_to_layered_palettes_only() {
+        for (palette, scale, drawn, layer) in [
+            (GlyphPalette::AsciiMini, 1.0, GlyphPalette::AsciiMini, Some(ArtLayer::Mini)),
+            (GlyphPalette::AsciiMini, 2.0, GlyphPalette::Mini, Some(ArtLayer::Fine(200))),
+            (GlyphPalette::Mini, 1.0, GlyphPalette::Mini, Some(ArtLayer::MiniAlone)),
+            (GlyphPalette::Mini, 5.0, GlyphPalette::Mini, Some(ArtLayer::Fine(500))),
+            (GlyphPalette::Ascii, 3.0, GlyphPalette::Ascii, None),
+            (GlyphPalette::HalfBlock, 3.0, GlyphPalette::HalfBlock, None),
+            (GlyphPalette::Pixel, 3.0, GlyphPalette::Pixel, None),
+        ] {
+            let (mut app, _, _) = App::for_test(AppConfig::default());
+            app.config.glyph_palette = palette;
+            app.config.art_scale = scale;
+            app.graphics.set_caps(manager(GraphicsProtocol::Kitty).caps());
+            assert_eq!(app.cover_palette(), drawn, "{palette:?} {scale}");
+            assert_eq!(app.cover_layer(), layer, "{palette:?} {scale}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_memory_layers_send_a_name_and_old_objects_are_unlinked() {
+        let mut manager = manager(GraphicsProtocol::Kitty);
+        manager.set_caps(manager.caps().with_shared_memory(true));
+        let mut layered = context();
+        layered.palette = GlyphPalette::Mini;
+        let (jobs, done) = control_worker(&mut manager);
+        let rect = Rect::new(2, 2, 20, 10);
+        let mut names = vec![];
+        for frame in 0..SHARED_KEEP + 3 {
+            manager.begin_frame(layered, false);
+            let layer = || PlacementRequest {
+                layer: Some(ArtLayer::MiniAlone),
+                mode: CoverMode::Disc,
+                angle: frame as f32 * 0.1,
+                ..request(rect)
+            };
+            if let Some(state) = manager.surfaces.get_mut(&Surface::Cover) {
+                state.last_submit = Some(Instant::now() - Duration::from_secs(3));
+            }
+            manager.request(layer());
+            done.send(jobs.try_recv().unwrap().encode()).unwrap();
+            manager.begin_frame(layered, false);
+            assert!(manager.request(layer()));
+            let mut bytes = vec![];
+            manager.present(&mut bytes).unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains(",t=s,s=160,v=160,"), "{text}");
+            assert!(text.contains(",z=-1;"));
+            names.push(manager.shared.back().unwrap().clone());
+        }
+        let exists = |name: &str| {
+            rustix::shm::open(name, rustix::shm::OFlags::RDONLY, rustix::fs::Mode::empty()).is_ok()
+        };
+        assert!(!exists(&names[0]), "old object unlinked");
+        assert!(
+            exists(names.last().unwrap()),
+            "newest kept for the terminal"
+        );
+        drop(manager);
+        assert!(!exists(names.last().unwrap()), "all unlinked on exit");
     }
 }

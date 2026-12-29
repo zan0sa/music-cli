@@ -513,7 +513,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('<') => app.adjust_playback_speed(-0.1),
         KeyCode::Char('>') => app.adjust_playback_speed(0.1),
         KeyCode::Char('0') => app.set_playback_speed(1.0),
-        KeyCode::Char('z') | KeyCode::Char('Z') => app.toggle_shuffle(),
+        KeyCode::Char('z') | KeyCode::Char('Z') => app.cycle_art_scale(),
+        KeyCode::Char('x') | KeyCode::Char('X') => app.toggle_shuffle(),
         KeyCode::Char('r') | KeyCode::Char('R') => app.cycle_repeat(),
         KeyCode::Char('v') | KeyCode::Char('V') => app.cycle_cover_mode(),
         KeyCode::Char('g') | KeyCode::Char('G') => app.cycle_glyph_palette(),
@@ -523,6 +524,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             if app.active_tab == SourceTab::YouTube && app.view_mode == PlayerView::Split =>
         {
             app.ytm_start_mix()
+        }
+        KeyCode::Char('d' | 'D') if app.active_tab == SourceTab::SoundCloud => {
+            app.sync_soundcloud()
         }
         KeyCode::Char('d' | 'D') => {
             app.download_selected_yt(key.modifiers.contains(KeyModifiers::SHIFT))
@@ -580,8 +584,16 @@ fn handle_sc_auth_key(app: &mut App, key: KeyEvent) {
     if let Some(crate::app::sc::ScAuthDialog::TokenInput { input, .. }) = &mut app.sc.auth_dialog {
         input.handle_key(key);
     }
+    let account_menu = matches!(
+        app.sc.auth_dialog,
+        Some(crate::app::sc::ScAuthDialog::AccountMenu)
+    );
     match command_key(key) {
         Some(KeyCode::Esc) => app.close_sc_auth_dialog(),
+        // Enter in the account box only closes it; signing out needs its own key
+        // so a stray L + Enter can't delete the saved token.
+        Some(KeyCode::Enter) if account_menu => app.close_sc_auth_dialog(),
+        Some(KeyCode::Char('X')) if account_menu => app.submit_sc_auth_dialog(),
         Some(KeyCode::Enter) => app.submit_sc_auth_dialog(),
         _ => {}
     }
@@ -681,6 +693,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             HitAction::Repeat => app.cycle_repeat(),
             HitAction::CoverMode => app.cycle_cover_mode(),
             HitAction::GlyphMode => app.cycle_glyph_palette(),
+            HitAction::ArtScale => app.cycle_art_scale(),
             HitAction::ToggleZenHands => app.toggle_zen_hands(),
             HitAction::Visualizer => app.cycle_visualizer_mode(),
             HitAction::PlayerView => app.cycle_player_view(),
@@ -910,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn e_and_button_share_visualizer_cycle_and_l_has_no_action() {
+    fn e_and_button_share_visualizer_cycle_and_shift_l_has_no_action() {
         let mut config = AppConfig::default();
         config.visualizer_mode = VisualizerMode::Perimeter;
         let (mut app, _commands, _events) = App::for_test(config);
@@ -946,6 +959,97 @@ mod tests {
                 assert!(!app.show_help && !app.show_settings && !app.search_focused);
             }
         }
+    }
+
+    #[test]
+    fn x_shuffles_and_l_does_not_loop() {
+        use crate::core::types::RepeatMode;
+        let mut config = AppConfig::default();
+        config.repeat = RepeatMode::All;
+        let (mut app, _commands, _events) = App::for_test(config);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.config.repeat, RepeatMode::All);
+        let shuffle = app.config.shuffle;
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.config.shuffle, !shuffle);
+    }
+
+    #[test]
+    fn help_overlay_lists_ascii_size_with_both_keyboard_layouts() {
+        let (mut app, _commands, _events) = App::for_test(AppConfig::default());
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = (0..50u16)
+            .map(|y| {
+                (0..100u16)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("z / Z  (я / Я)"), "{text}");
+        assert!(text.contains("размер ASCII-обложки: 1x–5x"), "{text}");
+    }
+
+    #[test]
+    fn z_steps_the_ascii_size_and_wraps() {
+        let (mut app, _commands, _events) = App::for_test(AppConfig::default());
+        for key in ['z', 'Z', 'я', 'Я'] {
+            let mut seen = vec![app.config.art_scale];
+            for _ in 0..5 {
+                press(&mut app, KeyCode::Char(key));
+                seen.push(app.config.art_scale);
+            }
+            assert_eq!(seen, [1.0, 2.0, 3.0, 4.0, 5.0, 1.0], "{key}");
+        }
+    }
+
+    #[test]
+    fn player_hints_show_live_ascii_size_and_include_z() {
+        let (mut app, _commands, _events) = App::for_test(AppConfig::default());
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let frame_text = |terminal: &Terminal<TestBackend>| {
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (expected_z, expected_footer, key) in [
+            ("z:1x", "v/g/z/e", None),
+            ("z:2x", "v/g/z/e", Some('z')),
+            ("z:3x", "v/g/z/e", Some('z')),
+        ] {
+            if let Some(key) = key {
+                press(&mut app, KeyCode::Char(key));
+            }
+            // The transient status line temporarily replaces the footer hints.
+            app.status_msg = None;
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let text = frame_text(&terminal);
+            assert!(text.contains(expected_z), "{text}");
+            assert!(text.contains(expected_footer), "{text}");
+        }
+        // Changing the size from the settings menu updates the same hint.
+        crate::ui::settings::activate(
+            &mut app,
+            crate::ui::settings::SettingsAction::ArtScale,
+        );
+        app.status_msg = None;
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(frame_text(&terminal).contains("z:4x"));
     }
 
     #[test]

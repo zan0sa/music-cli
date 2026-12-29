@@ -1,4 +1,5 @@
 pub mod appearance;
+pub mod art_layers;
 pub mod art_widget;
 mod compact_player;
 pub mod cover_pane;
@@ -13,6 +14,7 @@ mod playlists;
 mod sc_view;
 pub mod scope;
 pub mod settings;
+mod shm_image;
 mod spotify_view;
 pub mod terminal_graphics;
 pub mod text_input;
@@ -291,7 +293,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(" трек  ", dim),
             Span::styled("tab", key),
             Span::styled(" вид  ", dim),
-            Span::styled("v/g/e", key),
+            Span::styled("v/g/z/e", key),
             Span::styled(" арт  ", dim),
             Span::styled("/ .", key),
             Span::styled(" поиск  ", dim),
@@ -324,7 +326,7 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, tab: SourceTab) {
         if tab == SourceTab::YouTube {
             Line::from("  F1–F4  Главная / Навигатор / Библиотека / Лайки")
         } else {
-            Line::from("  1–5               локальные / YouTube / радио / Яндекс / SoundCloud")
+            Line::from("  1–7               локальные / YouTube / радио / Яндекс / SoundCloud / Spotify / VK")
         },
         Line::from("  enter / 2×клик    воспроизвести выбранный трек"),
         Line::from("  space             пауза / продолжить"),
@@ -338,13 +340,16 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, tab: SourceTab) {
         Line::from("  Shift+D           обновить теги скачанного трека YouTube"),
         Line::from("  t                 добавить текст к локальному треку"),
         Line::from("  s / shift+s       сменить сортировку / направление"),
-        Line::from("  z / r             перемешивание / повтор"),
+        Line::from("  x / X             перемешивание"),
+        Line::from("  r / R             повтор (выкл / все / один)"),
+        Line::from("  z / Z  (я / Я)    размер ASCII-обложки: 1x–5x"),
+        Line::from("  l / L             вход в аккаунт (SoundCloud, Яндекс, Spotify, VK)"),
         Line::from("  tab / f           сменить вид плеера"),
         Line::from("  esc               Split / каталог YouTube Music"),
         Line::from("  клик по «вид»     сменить вид плеера"),
-        Line::from("  v / g / e         обложка · ASCII/Pixel/HD · визуализатор"),
+        Line::from("  v / g / e         обложка · ASCII/ascii+mini/mini/Pixel/HD · визуализатор"),
         Line::from("  h / р              руки в Zen с обложкой по центру"),
-        Line::from("  d / b / i         скачать с youtube / ★ радио / установить yt-dlp"),
+        Line::from("  d / b / i         скачать с youtube (в soundcloud: лайки и коллекции) / ★ радио / установить yt-dlp"),
         #[cfg(windows)]
         Line::from("  o                 настройки (выбор ЦАП / WASAPI Shared & Exclusive)"),
         #[cfg(target_os = "linux")]

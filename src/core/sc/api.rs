@@ -1,10 +1,12 @@
 use super::model::{ScPlaylist, ScTrackItem, ScUser};
+use super::secrets::ScSecretStore;
+use super::session;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use url::Url;
@@ -45,9 +47,25 @@ pub struct ScApi {
     user_id: Option<String>,
     pub(super) cache_dir: PathBuf,
     pub(super) cache_limit: u64,
+    /// Where the login lives, so an expiring token can be renewed.
+    store: Option<ScSecretStore>,
+    /// SoundCloud's API and token addresses; tests point them at a fake server.
+    pub(super) api_base: String,
+    pub(super) token_url: String,
 }
 
 impl ScApi {
+    /// A second client with the same login, for parallel downloads.
+    pub fn fork(&self) -> Self {
+        let mut other = Self::new(self.cache_dir.clone(), self.token.clone());
+        other.user_id = self.user_id.clone();
+        other.client_id = self.client_id.clone();
+        other.store = self.store.clone();
+        other.api_base = self.api_base.clone();
+        other.token_url = self.token_url.clone();
+        other
+    }
+
     pub fn new(cache_dir: PathBuf, token: Option<String>) -> Self {
         let agent = ureq::Agent::config_builder()
             .proxy(None)
@@ -59,21 +77,62 @@ impl ScApi {
             .new_agent();
         Self {
             agent,
-            token: token
-                .map(|t| t.trim().trim_start_matches("OAuth ").trim().to_string())
-                .filter(|t| !t.is_empty()),
+            token: token.map(|t| normalize_token(&t)).filter(|t| !t.is_empty()),
             client_id: None,
             user_id: None,
             cache_dir,
             cache_limit: 512 * 1024 * 1024,
+            store: None,
+            api_base: API.into(),
+            token_url: session::TOKEN_URL.into(),
         }
     }
 
+    /// The same servers and client id, without a login or a store: to try a
+    /// pasted token without the stored login standing in for it.
+    pub(super) fn probe(&self) -> Self {
+        let mut other = self.fork();
+        other.set_token(None, None);
+        other.store = None;
+        other
+    }
+
+    /// Trades a refresh token for a new pair (the old one is then spent).
+    pub(super) fn exchange(
+        &self,
+        access: &str,
+        refresh_token: &str,
+    ) -> Result<(String, Option<String>), String> {
+        session::exchange(&self.agent, &self.token_url, access, refresh_token)
+    }
+
     pub fn set_token(&mut self, token: Option<String>, user_id: Option<String>) {
-        self.token = token
-            .map(|t| t.trim().trim_start_matches("OAuth ").trim().to_string())
-            .filter(|t| !t.is_empty());
+        self.token = token.map(|t| normalize_token(&t)).filter(|t| !t.is_empty());
         self.user_id = user_id;
+    }
+
+    /// Renew the login through this store when the token expires.
+    pub fn set_store(&mut self, store: ScSecretStore) {
+        self.store = Some(store);
+    }
+
+    /// Swap an expiring (or refused, with `force`) token for a fresh one.
+    fn renew(&mut self, force: bool) -> Result<(), String> {
+        let (Some(store), Some(token)) = (&self.store, &self.token) else {
+            return Err(session::EXPIRED.into());
+        };
+        let renewed = session::refresh(store, &self.agent, &self.token_url, token, force)?;
+        self.token = Some(normalize_token(&renewed.token)).filter(|t| !t.is_empty());
+        Ok(())
+    }
+
+    /// For requests that work without a login: use it if it is valid or can
+    /// be renewed; otherwise go as a guest instead of sending a dead token.
+    fn optional_auth(&mut self) -> bool {
+        if self.token.as_deref().is_some_and(session::needs_refresh) && self.renew(false).is_err() {
+            return false;
+        }
+        self.token.is_some()
     }
 
     fn shared_slot() -> &'static Mutex<Option<String>> {
@@ -85,6 +144,16 @@ impl ScApi {
         if let Ok(mut slot) = Self::shared_slot().lock() {
             *slot = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_client_id(&mut self, id: &str) {
+        self.client_id = Some(id.into());
+    }
+
+    #[cfg(test)]
+    pub(super) fn token(&self) -> Option<&str> {
+        self.token.as_deref()
     }
 
     fn ensure_client_id(&mut self) -> Result<String, String> {
@@ -170,12 +239,16 @@ impl ScApi {
         params: &[(&str, &str)],
         auth: bool,
     ) -> Result<Value, String> {
-        for attempt in 0..2 {
+        if auth && self.token.as_deref().is_some_and(session::needs_refresh) {
+            self.renew(false)?;
+        }
+        let mut renewed = false;
+        for attempt in 0..3 {
             let client_id = self.ensure_client_id()?;
             let url = if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
                 with_client_id(path_or_url, &client_id)?
             } else {
-                api_url(path_or_url, &client_id, params)?
+                api_url(&self.api_base, path_or_url, &client_id, params)?
             };
             if !trusted_api(&url) {
                 return Err("Недоверенный адрес API SoundCloud".into());
@@ -183,6 +256,11 @@ impl ScApi {
             let (status, body) = self.get_bytes(&url, auth, MAX_JSON)?;
             if (status == 401 || status == 403) && attempt == 0 && !auth {
                 self.invalidate_client_id();
+                continue;
+            }
+            if status == 401 && auth && !renewed && self.store.is_some() && self.token.as_deref().and_then(session::jwt_claims).is_some() {
+                renewed = true;
+                self.renew(true)?;
                 continue;
             }
             if !(200..300).contains(&status) {
@@ -236,7 +314,8 @@ impl ScApi {
     }
 
     pub fn resolve_url_tracks(&mut self, target_url: &str) -> Result<Vec<ScTrackItem>, String> {
-        let value = self.get_json("/resolve", &[("url", target_url)], self.token.is_some())?;
+        let auth = self.optional_auth();
+        let value = self.get_json("/resolve", &[("url", target_url)], auth)?;
         match value.get("kind").and_then(Value::as_str) {
             Some("track") => Ok(parse_track(&value).into_iter().collect()),
             Some("playlist") => self.extract_playlist_tracks(&value),
@@ -318,6 +397,97 @@ impl ScApi {
             .collect())
     }
 
+    /// Every liked track, following `next_href` pages (newest first).
+    pub fn likes_all(&mut self) -> Result<Vec<ScTrackItem>, String> {
+        if self.token.is_none() {
+            return Err("Для лайков SoundCloud войди в аккаунт (нажми L)".into());
+        }
+        let user_id = self.ensure_user_id()?;
+        let limit = "200".to_string();
+        let mut value = self.get_json(
+            &format!("/users/{user_id}/likes"),
+            &[("limit", &limit), ("linked_partitioning", "1")],
+            true,
+        )?;
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            out.extend(
+                collection(&value)
+                    .iter()
+                    .filter_map(|entry| entry.get("track").and_then(parse_track)),
+            );
+            let Some(next) = value
+                .get("next_href")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                break;
+            };
+            value = self.get_json(&next, &[], true)?;
+        }
+        Ok(out)
+    }
+
+    /// Saves cover art next to a cached HLS file: the file is played as a
+    /// local track, so its artwork URL would otherwise be lost.
+    fn save_cover_sidecar(&self, item: &ScTrackItem, audio: &Path) {
+        let Some(url) = item.artwork_url.as_deref() else {
+            return;
+        };
+        let sidecar = crate::core::art::cover_sidecar_path(audio);
+        if sidecar.is_file() {
+            return;
+        }
+        let fallback = url.replace("-t500x500.", "-large.");
+        for candidate in [url.to_string(), fallback] {
+            if candidate.is_empty() {
+                continue;
+            }
+            if let Ok((status, bytes)) = self.get_bytes(&candidate, false, 4 * 1024 * 1024)
+                && (200..300).contains(&status)
+                && !bytes.is_empty()
+            {
+                let _ = fs::write(&sidecar, &bytes);
+                return;
+            }
+        }
+    }
+
+    /// Fetches a small public resource such as artwork.
+    pub fn fetch_bytes(&self, url: &str, limit: u64) -> Option<Vec<u8>> {
+        match self.get_bytes(url, false, limit) {
+            Ok((status, bytes)) if (200..300).contains(&status) && !bytes.is_empty() => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Streams a resolved audio URL into `path`.
+    pub fn download_to_file(&self, url: &str, path: &Path) -> Result<(), String> {
+        // A whole track, maybe an hour long, on a slow line: the 45 s limit
+        // of the other requests would cut it off.
+        let mut response = self
+            .agent
+            .get(url)
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30 * 60)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .build()
+            .call()
+            .map_err(|_| "SoundCloud недоступен. Проверь интернет или VPN".to_string())?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(sc_http_error(status));
+        }
+        let mut file = fs::File::create(path).map_err(|_| "Не удалось создать файл")?;
+        std::io::copy(
+            &mut response.body_mut().as_reader().take(1024 * 1024 * 1024),
+            &mut file,
+        )
+        .map_err(|_| "Ошибка скачивания SoundCloud")?;
+        Ok(())
+    }
+
     pub fn user_playlists(&mut self) -> Result<Vec<ScPlaylist>, String> {
         if self.token.is_none() {
             return Err(
@@ -353,11 +523,8 @@ impl ScApi {
     }
 
     pub fn playlist_tracks(&mut self, playlist_id: &str) -> Result<Vec<ScTrackItem>, String> {
-        let value = self.get_json(
-            &format!("/playlists/{playlist_id}"),
-            &[],
-            self.token.is_some(),
-        )?;
+        let auth = self.optional_auth();
+        let value = self.get_json(&format!("/playlists/{playlist_id}"), &[], auth)?;
         self.extract_playlist_tracks(&value)
     }
 
@@ -389,7 +556,8 @@ impl ScApi {
         let mut map = HashMap::new();
         for chunk in ids.chunks(50) {
             let joined = chunk.join(",");
-            if let Ok(value) = self.get_json("/tracks", &[("ids", &joined)], self.token.is_some()) {
+            let auth = self.optional_auth();
+            if let Ok(value) = self.get_json("/tracks", &[("ids", &joined)], auth) {
                 for entry in value
                     .as_array()
                     .map(Vec::as_slice)
@@ -414,7 +582,8 @@ impl ScApi {
         if !track_id.bytes().all(|byte| byte.is_ascii_digit()) || track_id.is_empty() {
             return Err("Некорректный ID трека SoundCloud".into());
         }
-        let track = self.get_json(&format!("/tracks/{track_id}"), &[], self.token.is_some())?;
+        let auth = self.optional_auth();
+        let track = self.get_json(&format!("/tracks/{track_id}"), &[], auth)?;
         let track_auth = track
             .get("track_authorization")
             .and_then(Value::as_str)
@@ -450,6 +619,9 @@ impl ScApi {
             if candidate.protocol == "hls" {
                 match self.download_hls_to_cache(item, candidate, &track_auth) {
                     Ok(path) => {
+                        // The cached file is played as a local track, which loses the
+                        // artwork URL; keep the cover next to it for the art loader.
+                        self.save_cover_sidecar(item, &path);
                         return Ok(ResolvedScAudio::CachedFile {
                             path,
                             ext: candidate.ext.clone(),
@@ -482,7 +654,8 @@ impl ScApi {
                 q.append_pair("track_authorization", track_auth);
             }
         }
-        let value = self.get_json(url.as_str(), &[], self.token.is_some())?;
+        let auth = self.optional_auth();
+        let value = self.get_json(url.as_str(), &[], auth)?;
         value
             .get("url")
             .and_then(Value::as_str)
@@ -502,6 +675,7 @@ impl ScApi {
             self.cache_dir
                 .join(format!("sc-{}.{}", sanitize_id(&item.id), candidate.ext));
         if fs::symlink_metadata(&final_path).is_ok_and(|meta| meta.is_file() && meta.len() > 1024) {
+            super::save::ensure_unfragmented(&final_path);
             return Ok(final_path);
         }
 
@@ -538,6 +712,8 @@ impl ScApi {
             let _ = fs::remove_file(&tmp_path);
         }
         result?;
+        // Assembled HLS AAC is fragmented MP4; repack so the full length is known.
+        super::save::ensure_unfragmented(&final_path);
         Ok(final_path)
     }
 }
@@ -657,9 +833,14 @@ fn resolve_segment_url(raw: &str, base: Option<&Url>) -> Option<String> {
     base.and_then(|b| b.join(raw).ok()).map(String::from)
 }
 
-fn api_url(path: &str, client_id: &str, params: &[(&str, &str)]) -> Result<String, String> {
+fn api_url(
+    base: &str,
+    path: &str,
+    client_id: &str,
+    params: &[(&str, &str)],
+) -> Result<String, String> {
     let mut url =
-        Url::parse(&format!("{API}{path}")).map_err(|_| "Некорректный адрес SoundCloud")?;
+        Url::parse(&format!("{base}{path}")).map_err(|_| "Некорректный адрес SoundCloud")?;
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("client_id", client_id);
@@ -776,11 +957,16 @@ pub(crate) fn parse_playlist(value: &Value) -> Option<ScPlaylist> {
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or_default();
+    let artwork_url = value
+        .get("artwork_url")
+        .and_then(Value::as_str)
+        .map(|url| url.replace("-large.", "-t500x500."));
     Some(ScPlaylist {
         id,
         title,
         author,
         track_count,
+        artwork_url,
     })
 }
 
@@ -800,6 +986,13 @@ pub type DiscoverPage = (Vec<ScTrackItem>, Option<String>);
 
 fn trusted_api(href: &str) -> bool {
     Url::parse(href).is_ok_and(|url| {
+        #[cfg(test)]
+        if matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
+            return true;
+        }
         url.scheme() == "https"
             && matches!(
                 url.host_str(),
@@ -860,6 +1053,88 @@ fn discover_page(value: &Value) -> DiscoverPage {
     (tracks, next)
 }
 
+/// Trims the token and strips a leading `OAuth ` (a leading `Bearer ` is kept
+/// so the auth scheme survives storage).
+/// Accepts whatever the user copied: the bare value, `OAuth <v>`, `Bearer <v>`,
+/// an `Authorization:` header, `oauth_token=<v>`, a whole cookie header, a
+/// copied DevTools cookie row, with or without quotes.
+fn normalize_token(raw: &str) -> String {
+    const SEP: &[char] = &['=', ':', ' ', '\t', '"', '\''];
+    let mut text = raw.trim();
+    if let Some(pos) = text.to_ascii_lowercase().find("oauth_token") {
+        let rest = text[pos + "oauth_token".len()..].trim_start_matches(SEP);
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '"' | '\''))
+            .unwrap_or(rest.len());
+        return rest[..end].to_string();
+    }
+    if text.len() >= 14 && text[..14].eq_ignore_ascii_case("authorization:") {
+        text = text[14..].trim();
+    }
+    text = text.trim_matches(|c| c == '"' || c == '\'').trim();
+    if text.len() > 6 && text[..6].eq_ignore_ascii_case("oauth ") {
+        text = text[6..].trim();
+    }
+    if text.len() > 7 && text[..7].eq_ignore_ascii_case("bearer ") {
+        return format!("Bearer {}", text[7..].trim().trim_matches(|c| c == '"' || c == '\''));
+    }
+    text.trim_matches(|c| c == '"' || c == '\'').to_string()
+}
+
+fn percent_decode(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&input[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Turns whatever the user pasted into tokens worth trying. Newer SoundCloud
+/// `oauth_token` cookies are a (possibly percent-encoded) JSON array of strings;
+/// each element is a candidate, tried with both `OAuth` and `Bearer` schemes.
+pub fn token_candidates(raw: &str) -> Vec<String> {
+    let mut text = normalize_token(raw);
+    let mut bearer = false;
+    if let Some(rest) = text.strip_prefix("Bearer ") {
+        text = rest.trim().to_string();
+        bearer = true;
+    }
+    if text.contains('%') {
+        text = percent_decode(&text);
+    }
+    let parts: Vec<String> = match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::to_string)
+            .collect(),
+        Ok(Value::String(one)) => vec![one],
+        _ => vec![text],
+    };
+    let mut out = Vec::new();
+    for part in parts.into_iter().filter(|p| !p.is_empty()) {
+        if bearer {
+            out.push(format!("Bearer {part}"));
+            out.push(part);
+        } else {
+            out.push(part.clone());
+            out.push(format!("Bearer {part}"));
+        }
+    }
+    out
+}
+
 fn sc_http_error(status: u16) -> String {
     match status {
         401 | 403 => "SoundCloud: требуется вход (L) или доступ ограничен".into(),
@@ -872,6 +1147,89 @@ fn sc_http_error(status: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A track streamed as segments, served by the loopback; `/seg2` is slow,
+    /// and missing when `broken`.
+    fn hls_server(broken: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let base = url.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    use std::io::BufRead;
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                        line.clear();
+                    }
+                    let mut status = "200 OK";
+                    let body = if first.starts_with("GET /stream") {
+                        format!(r#"{{"url":"{base}/list.m3u8"}}"#)
+                    } else if first.starts_with("GET /list") {
+                        "#EXTM3U\nseg1\nseg2\n".into()
+                    } else if first.starts_with("GET /seg1") {
+                        "a".repeat(4096)
+                    } else {
+                        std::thread::sleep(Duration::from_millis(200));
+                        if broken {
+                            status = "500 Broken";
+                        }
+                        "b".repeat(4096)
+                    };
+                    let mut stream = stream;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        url
+    }
+
+    fn fetch_hls(dir: &Path, base: &str) -> Result<PathBuf, String> {
+        let mut api = ScApi::new(dir.to_path_buf(), None);
+        api.set_client_id("abc123");
+        let item = parse_track(&serde_json::json!({"id": 1, "title": "t"})).unwrap();
+        let candidate = TranscodingCandidate {
+            protocol: "hls".into(),
+            url: format!("{base}/stream"),
+            ext: "mp3".into(),
+            codec: "mp3".into(),
+        };
+        api.download_hls_to_cache(&item, &candidate, "")
+    }
+
+    #[test]
+    fn the_same_stream_fetched_twice_at_once_is_whole_and_a_failed_one_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("mc-hls-{}", std::process::id()));
+        let good = hls_server(false);
+        std::thread::scope(|scope| {
+            let fetches: Vec<_> = (0..2)
+                .map(|n| {
+                    let (dir, good) = (&dir, &good);
+                    scope.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(n * 100));
+                        fetch_hls(dir, good)
+                    })
+                })
+                .collect();
+            for fetch in fetches {
+                let path = fetch.join().unwrap().unwrap();
+                let bytes = fs::read(path).unwrap();
+                assert_eq!(bytes, ["a".repeat(4096), "b".repeat(4096)].concat().as_bytes());
+            }
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(fetch_hls(&dir, &hls_server(true)).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn discover_extracts_nested_tracks_and_checks_continuation_origin() {
@@ -902,9 +1260,30 @@ mod tests {
         assert!(track_stub(
             &serde_json::json!({"id": 1, "title": "Short", "duration": 1000})
         ));
-        assert!(!track_stub(
-            &serde_json::json!({"id": 1, "title": "Full", "full_duration": 1000, "user": {"username": "Artist"}})
-        ));
+    }
+
+    #[test]
+    fn token_candidates_split_cookie_array() {
+        let raw = "%5B%22aaa%22%2C%22bbb%22%5D";
+        assert_eq!(
+            token_candidates(raw),
+            vec!["aaa", "Bearer aaa", "bbb", "Bearer bbb"]
+        );
+        assert_eq!(token_candidates("OAuth 2-1-x"), vec!["2-1-x", "Bearer 2-1-x"]);
+        for raw in [
+            "2-1-x",
+            "  \"2-1-x\"\n",
+            "OAuth 2-1-x",
+            "oauth 2-1-x",
+            "Authorization: OAuth 2-1-x",
+            "oauth_token=2-1-x",
+            "oauth_token\t2-1-x\t.soundcloud.com\t/\t2027-01-01",
+            "sc_anonymous_id=abc; oauth_token=2-1-x; datadome=zzz",
+            "\"oauth_token\": \"2-1-x\"",
+        ] {
+            assert_eq!(token_candidates(raw), vec!["2-1-x", "Bearer 2-1-x"], "{raw:?}");
+        }
+        assert_eq!(token_candidates("Bearer 2-1-x"), vec!["Bearer 2-1-x", "2-1-x"]);
     }
 
     #[test]

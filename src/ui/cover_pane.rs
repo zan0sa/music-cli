@@ -190,6 +190,7 @@ fn cover_layout(area: Rect, visualizer: VisualizerMode) -> CoverLayout {
 }
 
 pub fn request_cover(app: &mut App, rect: Rect, surface: Surface, mode: CoverMode) -> bool {
+    let layer = app.cover_layer();
     app.graphics.enabled()
         && app.graphics.request(PlacementRequest {
             rect,
@@ -198,6 +199,7 @@ pub fn request_cover(app: &mut App, rect: Rect, surface: Surface, mode: CoverMod
             angle: app.cover.angle,
             texture_key: app.cover.revision,
             source: RasterSource::Cover(app.cover.texture.clone()),
+            layer,
         })
 }
 
@@ -211,7 +213,7 @@ pub fn layout_for(app: &App, area: Rect) -> CoverLayout {
 }
 
 pub fn draw_layout(frame: &mut Frame, app: &mut App, placement: CoverLayout) {
-    let palette = app.graphics.caps().effective(app.requested_palette());
+    let palette = app.cover_palette();
     let native = app.graphics.enabled();
     let cover = placement.cover;
     let mode = app.config.cover_mode;
@@ -238,11 +240,17 @@ pub fn draw_layout(frame: &mut Frame, app: &mut App, placement: CoverLayout) {
         let ready = cover.width >= 6
             && cover.height >= 4
             && request_cover(app, cover, Surface::Cover, mode);
+        // Layered palettes draw their text over the image, at the image's rotation.
+        let layered = native && palette.under_layer().is_some();
         let orbit = (!native
             && app.config.cover_mode == CoverMode::Disc
             && app.config.visualizer_mode == VisualizerMode::Perimeter)
             .then_some(&analysis.bands);
-        if !ready && cover.width >= 6 && cover.height >= 4 {
+        if (!ready || layered) && cover.width >= 6 && cover.height >= 4 {
+            let live_angle = app.cover.angle;
+            if layered && let Some(angle) = app.graphics.shown_layer_angle(Surface::Cover) {
+                app.cover.angle = angle;
+            }
             app.cover.render(
                 cover.width.into(),
                 cover.height.into(),
@@ -251,6 +259,7 @@ pub fn draw_layout(frame: &mut Frame, app: &mut App, placement: CoverLayout) {
                 analysis.bass,
                 orbit,
             );
+            app.cover.angle = live_angle;
             frame.render_widget(
                 AsciiFrameWidget {
                     frame: &app.cover.frame,
@@ -319,7 +328,8 @@ pub fn mode_buttons(app: &App, view: String) -> Vec<(String, HitAction)> {
         (
             if app.hd_fallback().is_some() {
                 format!(
-                    "g:hd>{}",
+                    "g:{}>{}",
+                    app.config.glyph_palette.label(),
                     app.graphics
                         .caps()
                         .effective(app.requested_palette())
@@ -329,6 +339,10 @@ pub fn mode_buttons(app: &App, view: String) -> Vec<(String, HitAction)> {
                 format!("g:{}", app.config.glyph_palette.label())
             },
             HitAction::GlyphMode,
+        ),
+        (
+            format!("z:{}x", app.config.art_scale),
+            HitAction::ArtScale,
         ),
         (
             format!("e:{}", app.config.visualizer_mode.label()),
@@ -439,6 +453,25 @@ mod tests {
     use crate::core::types::{GlyphPalette, PlayerView};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn mode_bar_shows_current_ascii_size_between_glyph_and_visualizer() {
+        let (mut app, _commands, _events) = App::for_test(AppConfig::default());
+        for (scale, expected) in [
+            (1.0, "z:1x"),
+            (2.0, "z:2x"),
+            (3.0, "z:3x"),
+            (4.0, "z:4x"),
+            (5.0, "z:5x"),
+        ] {
+            app.config.art_scale = scale;
+            let buttons = mode_buttons(&app, "Tab:вид".into());
+            assert_eq!(buttons[3].0, expected);
+            assert_eq!(buttons[3].1, HitAction::ArtScale);
+            assert_eq!(buttons[2].1, HitAction::GlyphMode);
+            assert_eq!(buttons[4].1, HitAction::Visualizer);
+        }
+    }
 
     #[test]
     fn bars_reserve_a_separate_pane_and_off_releases_it() {
@@ -568,6 +601,8 @@ mod tests {
                             .fill(if eq == VisualizerMode::Bars { 0.4 } else { 0.7 });
                         for palette in [
                             GlyphPalette::Ascii,
+                            GlyphPalette::AsciiMini,
+                            GlyphPalette::Mini,
                             GlyphPalette::HalfBlock,
                             GlyphPalette::Pixel,
                         ] {

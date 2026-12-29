@@ -274,7 +274,7 @@ pub fn draw_sc_auth_dialog(frame: &mut Frame, app: &App, area: Rect) {
             let masked = "*".repeat(input.as_str().chars().count().min(40));
             let lines = vec![
                 Line::from(Span::styled(
-                    "OAuth-токен (cookie oauth_token, скрыт при вводе):",
+                    "Cookies oauth_token и oauth_refresh_token через пробел (скрыто):",
                     Style::default().fg(Color::Rgb(150, 161, 181)),
                 )),
                 Line::from(vec![
@@ -311,14 +311,14 @@ pub fn draw_sc_auth_dialog(frame: &mut Frame, app: &App, area: Rect) {
                         ),
                     ]),
                     Line::from(""),
-                    Line::from("Нажми Enter, чтобы выйти из аккаунта SoundCloud и удалить токен."),
+                    Line::from("Нажми Shift+X, чтобы выйти из аккаунта SoundCloud и удалить токен."),
                 ]
             } else {
                 vec![Line::from("Вы не вошли в аккаунт.")]
             };
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), chunks[0]);
             frame.render_widget(
-                Paragraph::new("Enter: выйти · Esc: закрыть")
+                Paragraph::new("Shift+X: выйти · Enter/Esc: закрыть")
                     .style(Style::default().fg(Color::Rgb(130, 142, 162))),
                 chunks[1],
             );
