@@ -133,7 +133,7 @@
 ### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/zan0sa/music-cli/main/install.ps1 | iex
 ```
 
 Установщик сам выбирает `music.exe` (x64) или `music-windows-x86.exe` (x86), проверяет `SHA256SUMS` и добавляет команду в `PATH`. Для запуска может понадобиться Visual C++ Redistributable той же разрядности.
@@ -143,12 +143,12 @@ irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1
 
 **CMD (Командная строка):**
 ```cmd
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 | iex"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/zan0sa/music-cli/main/install.ps1 | iex"
 ```
 
 **Если команда `music` уже занята:**
 ```powershell
-irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 -OutFile install.ps1
+irm https://raw.githubusercontent.com/zan0sa/music-cli/main/install.ps1 -OutFile install.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -CommandName music-cli
 ```
 
@@ -157,7 +157,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -CommandName m
 ### Ubuntu, Debian, Fedora и другие Linux (x86_64)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zan0sa/music-cli/main/install.sh | sh
 ```
 
 Скачивает готовый `music-linux-x86_64` и сверяет SHA-256 по `SHA256SUMS`. Нужны совместимая glibc и ALSA (`libasound2` / `libasound2t64` в Debian/Ubuntu, `alsa-lib` в Fedora). Для скачивания бинарника в текущую папку передай `sh -s -- --no-install`. Для другого имени команды передай `sh -s -- --name music-cli`.
@@ -173,7 +173,7 @@ sudo pacman -U ./music-cli-*-x86_64.pkg.tar.zst
 ### macOS (Apple Silicon и Intel)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zan0sa/music-cli/main/install.sh | sh
 ```
 
 Установщик выбирает `music-macos-arm64` или `music-macos-x86_64` и проверяет `SHA256SUMS`. HD-обложки работают в Kitty, iTerm2 и терминалах с Sixel; помощник YouTube Music автоматически ставит универсальный `yt-dlp_macos` с проверкой SHA-256.
