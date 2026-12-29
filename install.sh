@@ -1,10 +1,10 @@
 #!/usr/bin/env sh
 # music-cli installer for Linux and macOS
-# Usage: curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh -s -- [--name NAME]
+# Usage: curl -fsSL https://raw.githubusercontent.com/zan0sa/music-cli/main/install.sh | sh -s -- [--name NAME]
 
 set -eu
 
-repo="${OWNER:-noobsera13-hash}/${REPO:-music-cli}"
+repo="${OWNER:-zan0sa}/${REPO:-music-cli}"
 ref="${REF:-main}"
 bin_dir="${BIN_DIR:-$HOME/.local/bin}"
 name=music
