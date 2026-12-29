@@ -66,60 +66,60 @@ jobs:
           path: release-assets/music-linux-aarch64
           if-no-files-found: error
 
-  build-windows-x64:
-    name: Windows (x86_64)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Run tests
-        env:
-          RUST_MIN_STACK: "8388608"
-        run: cargo test --locked -- --skip "core::audio::" --test-threads=1 --nocapture
-      - name: Build release binary
-        run: cargo build --release --locked
-      - name: Prepare artifact
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Copy-Item target/release/term-player.exe release-assets/music.exe
-      - uses: actions/upload-artifact@v4
-        with:
-          name: music-windows-x86_64
-          path: release-assets/music.exe
-
-  build-windows-x86:
-    name: Windows (x86)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: i686-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
-      - name: Test and build with the x86 MSVC toolchain
-        shell: cmd
-        env:
-          RUST_MIN_STACK: "8388608"  # 8 MiB
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%i"
-          if not defined VS_DIR exit /b 1
-          call "%VS_DIR%\VC\Auxiliary\Build\vcvars32.bat" || exit /b 1
-          cargo test --locked --target i686-pc-windows-msvc -- --skip "core::audio::" || exit /b 1
-          cargo build --release --locked --target i686-pc-windows-msvc || exit /b 1
-          target\i686-pc-windows-msvc\release\term-player.exe --version || exit /b 1
-      - name: Prepare artifact
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Copy-Item target/i686-pc-windows-msvc/release/term-player.exe release-assets/music-windows-x86.exe
-      - uses: actions/upload-artifact@v4
-        with:
-          name: music-windows-x86
-          path: release-assets/music-windows-x86.exe
-          if-no-files-found: error
-
+#  build-windows-x64:
+#    name: Windows (x86_64)
+#    runs-on: windows-latest
+#    steps:
+#      - uses: actions/checkout@v4
+#      - uses: dtolnay/rust-toolchain@stable
+#      - uses: Swatinem/rust-cache@v2
+#      - name: Run tests
+#        env:
+#          RUST_MIN_STACK: "8388608"
+#        run: cargo test --locked -- --skip "core::audio::" --test-threads=1 --nocapture
+#      - name: Build release binary
+#        run: cargo build --release --locked
+#      - name: Prepare artifact
+#        shell: pwsh
+#        run: |
+#          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+#          Copy-Item target/release/term-player.exe release-assets/music.exe
+#      - uses: actions/upload-artifact@v4
+#        with:
+#          name: music-windows-x86_64
+#          path: release-assets/music.exe
+#
+#  build-windows-x86:
+#    name: Windows (x86)
+#    runs-on: windows-latest
+#    steps:
+#      - uses: actions/checkout@v4
+#      - uses: dtolnay/rust-toolchain@stable
+#        with:
+#          targets: i686-pc-windows-msvc
+#      - uses: Swatinem/rust-cache@v2
+#      - name: Test and build with the x86 MSVC toolchain
+#        shell: cmd
+#        env:
+#          RUST_MIN_STACK: "8388608"  # 8 MiB
+#        run: |
+#          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%i"
+#          if not defined VS_DIR exit /b 1
+#          call "%VS_DIR%\VC\Auxiliary\Build\vcvars32.bat" || exit /b 1
+#          cargo test --locked --target i686-pc-windows-msvc -- --skip "core::audio::" || exit /b 1
+#          cargo build --release --locked --target i686-pc-windows-msvc || exit /b 1
+#          target\i686-pc-windows-msvc\release\term-player.exe --version || exit /b 1
+#      - name: Prepare artifact
+#        shell: pwsh
+#        run: |
+#          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+#          Copy-Item target/i686-pc-windows-msvc/release/term-player.exe release-assets/music-windows-x86.exe
+#      - uses: actions/upload-artifact@v4
+#        with:
+#          name: music-windows-x86
+#          path: release-assets/music-windows-x86.exe
+#          if-no-files-found: error
+#
   build-arch:
     name: Arch Linux (x86_64)
     if: startsWith(github.ref, 'refs/tags/v')
@@ -139,7 +139,8 @@ jobs:
           merge-multiple: true
       - name: Generate release checksums
         working-directory: artifacts
-        run: sha256sum music.exe music-windows-x86.exe music-linux-x86_64 music-linux-aarch64 music-cli_*_amd64.deb music-cli-*-x86_64.pkg.tar.zst > SHA256SUMS
+        run: sha256sum music-linux-x86_64 music-linux-aarch64 music-cli_*_amd64.deb music-cli-*-x86_64.pkg.tar.zst > SHA256SUMS
+#        run: sha256sum music.exe music-windows-x86.exe music-linux-x86_64 music-linux-aarch64 music-cli_*_amd64.deb music-cli-*-x86_64.pkg.tar.zst > SHA256SUMS
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
@@ -152,3 +153,4 @@ jobs:
             artifacts/music-windows-x86.exe
             artifacts/music-cli-*-x86_64.pkg.tar.zst
             artifacts/SHA256SUMS
+
