@@ -76,7 +76,7 @@ jobs:
       - name: Run tests
         env:
           RUST_MIN_STACK: "8388608"
-        run: cargo test --locked -- --skip "core::audio::"
+        run: cargo test --locked -- --skip "core::audio::" --test-threads=1 --nocapture
       - name: Build release binary
         run: cargo build --release --locked
       - name: Prepare artifact
@@ -139,7 +139,7 @@ jobs:
           merge-multiple: true
       - name: Generate release checksums
         working-directory: artifacts
-        run: sha256sum music.exe music-windows-x86.exe music-linux-x86_64 music-linux-aarch64 music-cli_*_amd64.deb music-macos-arm64 music-macos-x86_64 music-cli-android.apk music-cli-*-x86_64.pkg.tar.zst > SHA256SUMS
+        run: sha256sum music.exe music-windows-x86.exe music-linux-x86_64 music-linux-aarch64 music-cli_*_amd64.deb music-cli-*-x86_64.pkg.tar.zst > SHA256SUMS
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
